@@ -1,7 +1,7 @@
 {
   "name": "@deepseek-ai/dsh-web-auth",
   "description": "Username/password login gate for the DeepSeek Harness web GUI: adds a login route plane and bridges an authenticated user into the harness token-to-cookie handshake, for LAN/0.0.0.0 serving",
-  "version": "0.1.0",
+  "version": "0.1.1",
   "private": true,
   "type": "module",
   "main": "lib/index.js",
