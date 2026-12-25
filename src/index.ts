@@ -23,7 +23,7 @@ export type { UserConfig } from './config.ts'
 export const name = '@deepseek-ai/dsh-web-auth'
 
 /** Services required before the login routes and provider can register. */
-export const inject = ['webServer', 'connection', 'connection.authentication', 'credentials']
+export const inject = ['webServer', 'connection', 'connection:authentication', 'credentials']
 
 /**
  * Register the login routes and authentication provider. `resolveUsers`
