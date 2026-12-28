@@ -1,5 +1,9 @@
 # dsh-web-auth
 
+## Compatibility
+
+Validated in isolation against DSH `0.4.0-rc.1`, Host commit `a27af8b2`, with exact rc1 DSH peers and the same Host Cordis `4.3.0` singleton. Typecheck, build, and all 40 mock tests pass. No production credentials or profile were accessed. See [rc1 validation](RC1-VALIDATION.md).
+
 A username/password login gate for the DSH Web profile. It adds a login page and a credential-submission route in front of the existing homepage, so the Web GUI can be reached over a LAN without handing every visitor the process launch token printed on the operator's console.
 
 It **adds two routes only** — `GET /login` and `POST /auth/login`, both declared `auth: 'anonymous'` so the 0.2.2-rc.3 default-`required` policy does not 503 the login form itself — and never weakens the harness's existing `/` and `/api` guards. On a correct password it mints this plugin's own signed, authority-bound session cookie, and the authentication provider registered on `connection.authentication` returns an owner Peer for every later request carrying it. Unauthenticated browser *navigations* are redirected to `/login`; the SPA's API calls still receive a real 401. The plugin gates access without bypassing the request fence.
