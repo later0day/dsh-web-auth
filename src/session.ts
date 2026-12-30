@@ -12,7 +12,7 @@
 
 import { createHmac, randomBytes, timingSafeEqual } from 'node:crypto'
 import { credentialKey } from '@deepseek-ai/dsh-credentials'
-import type { CredentialProvider, CredentialRecord } from '@deepseek-ai/dsh-credentials'
+import type { CredentialKey, CredentialProvider, CredentialRecord } from '@deepseek-ai/dsh-credentials'
 import type { ConnectionTrustRequest } from '@deepseek-ai/dsh-client-connection'
 
 /** Credential record key holding the cookie signing secret. */
@@ -129,18 +129,73 @@ async function initializeSecret(credentials: CredentialProvider): Promise<Buffer
 /** Mints and verifies the signed, authority-bound session cookie. */
 export class SessionAuth {
   private readonly maxAgeMs: number
+  private secret: Buffer | undefined
+  private generation = 0
+  private disposed = false
+  private refreshing: Promise<{ secret: Buffer; generation: number }> | undefined
 
-  private constructor(private readonly secret: Buffer, maxAgeDays: number) {
+  private constructor(private readonly credentials: CredentialProvider, maxAgeDays: number) {
     this.maxAgeMs = maxAgeDays * DAY_MS
   }
 
   /**
    * Create the persistent signing secret if the home has none.
    * @param credentials - persistent credential provider for the Web profile.
+   * @param observe - register a context-owned synchronous record-update listener.
    * @param maxAgeDays - absolute cookie lifetime in days; defaults to 30.
    */
-  static async create(credentials: CredentialProvider, maxAgeDays = SESSION_MAX_AGE_DAYS): Promise<SessionAuth> {
-    return new SessionAuth(await initializeSecret(credentials), maxAgeDays)
+  static async create(
+    credentials: CredentialProvider,
+    observe: (listener: (key: CredentialKey) => void, dispose: () => void) => () => void,
+    maxAgeDays = SESSION_MAX_AGE_DAYS,
+  ): Promise<SessionAuth> {
+    const sessions = new SessionAuth(credentials, maxAgeDays)
+    // Subscribe before asynchronous work; invalidation must be synchronous.
+    const unobserve = observe((key) => {
+      if (key !== SECRET_RECORD_KEY) return
+      sessions.secret = undefined
+      sessions.generation += 1
+    }, () => { sessions.dispose() })
+    try {
+      await sessions.refreshSecret()
+    } catch (error) {
+      sessions.dispose()
+      unobserve()
+      throw error
+    }
+    return sessions
+  }
+
+  private refreshSecret(): Promise<{ secret: Buffer; generation: number }> {
+    if (this.disposed) return Promise.reject(new Error('dsh-web-auth: session authentication disposed'))
+    // Concurrent successful logins share the read; unchanged keys need not
+    // interrupt existing sessions. Events and read failures still invalidate.
+    this.refreshing ??= this.readSecret().catch((error: unknown) => {
+      this.secret = undefined
+      this.generation += 1
+      throw error
+    }).finally(() => { this.refreshing = undefined })
+    return this.refreshing
+  }
+
+  private async readSecret(): Promise<{ secret: Buffer; generation: number }> {
+    await initializeSecret(this.credentials)
+    // Creation may publish our own event. Read after it, fencing subsequent
+    // updates so no in-flight read can restore an obsolete key.
+    const generation = this.generation
+    const secret = storedSecret(await this.credentials.readRecord(SECRET_RECORD_KEY))
+    if (secret === undefined || generation !== this.generation || this.disposed) {
+      throw new Error('dsh-web-auth: session-secret changed during login; retry login')
+    }
+    this.secret = secret
+    return { secret, generation }
+  }
+
+  /** Disable verification and prevent in-flight login reads restoring a key. */
+  dispose(): void {
+    this.disposed = true
+    this.secret = undefined
+    this.generation += 1
   }
 
   /**
@@ -149,7 +204,12 @@ export class SessionAuth {
    * @param secure - whether the receiving listener serves TLS.
    * @returns the Set-Cookie header value.
    */
-  cookieFor(headers: ConnectionTrustRequest['headers'], secure: boolean): string {
+  async cookieFor(headers: ConnectionTrustRequest['headers'], secure: boolean): Promise<string> {
+    // Only password-success calls this: verification never reads or writes.
+    const { secret, generation } = await this.refreshSecret()
+    if (generation !== this.generation || this.disposed) {
+      throw new Error('dsh-web-auth: session-secret changed during login; retry login')
+    }
     // The login POST has passed the authorize fence, so Host is present; a
     // missing Host falls back to the empty audience rather than failing the
     // verified login.
@@ -159,7 +219,7 @@ export class SessionAuth {
     const body = encodeBase64Url(Buffer.from(JSON.stringify({
       version: PAYLOAD_VERSION, authority, issuedAt, expiresAt,
     } satisfies SessionPayload), 'utf8'))
-    const value = `v${PAYLOAD_VERSION}.${body}.${encodeBase64Url(this.signature(body))}`
+    const value = `v${PAYLOAD_VERSION}.${body}.${encodeBase64Url(this.signature(body, secret))}`
     const attributes = `${SESSION_COOKIE}=${value}; Max-Age=${String(Math.floor(this.maxAgeMs / 1000))}; Path=/; Expires=${new Date(expiresAt).toUTCString()}; HttpOnly; SameSite=Strict`
     return secure ? `${attributes}; Secure` : attributes
   }
@@ -171,6 +231,7 @@ export class SessionAuth {
    * @returns true only for an unexpired cookie signed by the stored secret for this authority.
    */
   verify(request: ConnectionTrustRequest, secure: boolean): boolean {
+    if (this.secret === undefined) return false
     const authority = requestAudience(request.headers, secure)
     if (authority === undefined) return false
     const value = readSessionCookie(header(request.headers, 'cookie'))
@@ -180,7 +241,7 @@ export class SessionAuth {
     if (parts.length !== 3 || version !== `v${PAYLOAD_VERSION}`
       || body === undefined || encodedSignature === undefined) return false
     const actual = decodeBase64Url(encodedSignature)
-    const expected = actual === undefined ? undefined : this.signature(body)
+    const expected = actual === undefined ? undefined : this.signature(body, this.secret)
     if (actual === undefined || expected === undefined
       || actual.byteLength !== expected.byteLength || !timingSafeEqual(actual, expected)) return false
     const bodyBytes = decodeBase64Url(body)
@@ -196,7 +257,7 @@ export class SessionAuth {
       && decoded.expiresAt - decoded.issuedAt <= this.maxAgeMs
   }
 
-  private signature(body: string): Buffer {
-    return createHmac('sha256', this.secret).update(body).digest()
+  private signature(body: string, secret: Buffer): Buffer {
+    return createHmac('sha256', secret).update(body).digest()
   }
 }

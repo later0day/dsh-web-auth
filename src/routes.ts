@@ -92,7 +92,11 @@ function trustRequest(req: IncomingMessage): ConnectionTrustRequest {
  */
 export async function applyRoutes(ctx: Context, deps: RouteDeps): Promise<void> {
   const { webServer, connection, credentials, users } = deps
-  const sessions = await SessionAuth.create(credentials)
+  const sessions = await SessionAuth.create(credentials, (listener, dispose) => {
+    const unobserve = ctx.on('credentials/record-updated', listener)
+    ctx.effect(() => dispose, 'dsh-web-auth: session authentication')
+    return () => { unobserve() }
+  })
   const nonces = new NonceStore(deps.nonceTtlSeconds * 1000)
   const throttle = new Throttle(deps.maxAttempts, deps.lockoutSeconds * 1000)
   // One owner Peer backs every cookie-authenticated request; the harness's
@@ -214,7 +218,7 @@ export async function applyRoutes(ctx: Context, deps: RouteDeps): Promise<void> 
     for (const key of keys) throttle.reset(key)
     // Mint this plugin's own session cookie; the redirect target is the clean
     // root, and the provider accepts the cookie on the next request.
-    reply(res, 303, { location: '/', 'set-cookie': sessions.cookieFor(req.headers, isSecure()) })
+    reply(res, 303, { location: '/', 'set-cookie': await sessions.cookieFor(req.headers, isSecure()) })
   }
 
   ctx.effect(() => webServer.register({

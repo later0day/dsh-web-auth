@@ -103,6 +103,7 @@ async function boot(options: {
   get: WebRoute['handler']
   post: WebRoute['handler']
   providerAuthenticate: (headers: Record<string, string>) => PeerScope | undefined
+  recordUpdated: (key: CredentialKey) => void
 }> {
   const routes = new Map<string, WebRoute['handler']>()
   const webServer = {
@@ -143,6 +144,10 @@ async function boot(options: {
       const list = listeners.get(event) ?? []
       list.push(listener)
       listeners.set(event, list)
+      return () => {
+        const at = list.indexOf(listener)
+        if (at !== -1) list.splice(at, 1)
+      }
     },
   } as unknown as Context
 
@@ -159,6 +164,9 @@ async function boot(options: {
   return {
     get: routes.get('/login')!,
     post: routes.get('/auth/login')!,
+    recordUpdated: (key) => {
+      for (const listener of listeners.get('credentials/record-updated') ?? []) listener(key)
+    },
     providerAuthenticate: (headers: Record<string, string>) =>
       provider.authenticate({ headers, method: 'GET', url: '/' }),
   }
@@ -250,7 +258,7 @@ describe('login routes', () => {
 
   it('POST with the correct password mints a session cookie and redirects to /', async () => {
     const records = new Map([[keyFor('alice'), grantFor('s3cret')]])
-    const { get, post, providerAuthenticate } = await boot({ records })
+    const { get, post, providerAuthenticate, recordUpdated } = await boot({ records })
     const { nonce, cookie } = await mintNonce(get)
     const { res, captured } = fakeRes()
     await post(fakePost(
@@ -274,6 +282,10 @@ describe('login routes', () => {
     expect(foreign).toBeUndefined()
     // Neither does a request without any cookie.
     expect(providerAuthenticate({ host: HOST })).toBeUndefined()
+    records.delete('dsh-web-auth/session-secret')
+    recordUpdated('dsh-web-auth/session-secret' as CredentialKey)
+    // Same synchronous provider is used for HTTP and upgrade admission.
+    expect(providerAuthenticate({ host: HOST, cookie: `${SESSION_COOKIE}=${session}` })).toBeUndefined()
   })
 
   it('a tampered session cookie value does not authenticate', async () => {

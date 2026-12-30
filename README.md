@@ -54,6 +54,16 @@ The browser follows the redirect to `/` carrying the cookie; the provider accept
 
 The cookie (`dsh-web-auth-session`, `HttpOnly; SameSite=Strict; Path=/`, plus `Secure` on a TLS listener) is `v1.<base64url JSON>.<HMAC-SHA256>` over `{ authority, issuedAt, expiresAt }`. The signing secret is a persistent `grant` record (`dsh-web-auth/session-secret`) in the credentials service, so sessions survive a restart; its audience is the request authority (origin under TLS, host otherwise), so a cookie minted for one Host is refused on another. Verification rejects any wrong signature, wrong authority, or expired payload.
 
+### Revocation and credential-provider contract
+
+Connection authentication is synchronous; credential record reads are asynchronous. The plugin listens to the public `credentials/record-updated` event and synchronously disables its cached signing key when `dsh-web-auth/session-secret` changes. Events never asynchronously re-enable a key. Verification performs no credential I/O or writes. Only startup and successful password login read/create the persistent key; read/write failures leave verification disabled and issue no session cookie. Concurrent updates during the final read reject login; retry with a fresh form.
+
+After the provider publishes a deletion or rotation, old cookies are refused on the next HTTP or WebSocket admission. Already admitted requests and open streams are not disconnected. Successful password login re-reads the current key, creating one only if absent. An update disables each active plugin instance until its next successful login or reload, including an update writing identical key material.
+
+This is provider-observed revocation, not a per-request disk check. External edits take effect only after observation and publication: watcher debounce, disabled watching, or failed reload retaining the last good snapshot delay visibility. Legacy/custom providers without record-update events require plugin reload/restart after deletion/rotation. For emergency global revocation, use a committed provider deletion/rotation that publishes the event, or stop/reload affected instances after changing storage. Do not rely on an unobserved file edit.
+
+The event-driven cache avoids a disk read, lock, or Promise on each request and preserves synchronous upgrade admission. It cannot offer stronger disk freshness or error visibility than the public provider. No private storage path or watcher is used.
+
 ## Password verification
 
 A password is stored as an scrypt verifier in a `grant` credential record, keyed `dsh-web-auth/u<sha256-hex-of-username>` (the `u` prefix keeps the id a valid lowercase-hex identifier for any username). The payload carries the salt, hash, and the exact cost parameters used, so verification re-derives with the record's own parameters. An unknown or malformed record still runs a dummy scrypt against a throwaway salt, so a missing account and a wrong password take indistinguishable time. The compare guards byte length before `timingSafeEqual`.
@@ -114,7 +124,7 @@ None. This plugin adds HTTP routes for browser login and contributes nothing to 
 
 ## Known Limitations and Deferred Work
 
-- **Coarse revocation only** — deleting a user's credential record blocks *future* logins, but an already-issued session cookie stays valid up to its 30-day bound. There is no per-user immediate kick; the emergency "log everyone out" is deleting the `dsh-web-auth/session-secret` record (sessions die on the next request; the next login re-creates it).
+- **Coarse revocation only** — deleting a user's credential record blocks *future* logins, not existing sessions. No per-user immediate kick is provided. Deleting/rotating `dsh-web-auth/session-secret` disables existing cookies once the provider publishes the record update; the next successful password login re-reads/re-creates the key. See the provider-observation and reload boundaries above.
 - **No per-user identity above the gate** — every login maps to the same owner Peer; there are no roles and no audit trail of who logged in.
 - **In-memory throttle** — attempt counts are per process and reset on restart; the `GET /login` render path is not rate-limited.
 - **Offline password enrollment only** — no interactive set-password command; see [Enrolling a password](#enrolling-a-password).
